@@ -1,21 +1,44 @@
 # Grover data engineering case study
 
-An hourly, incremental pipeline from S3 to Snowflake.
+The legacy pipeline scans the whole S3 bucket and overwrites the target table on every run. This one loads **only new or changed files** and appends them, so history is kept and reruns are safe.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    G["Event generator<br/>(Docker image)"] -->|NDJSON files| S3[("S3 bucket<br/>ingestion_date=YYYY-MM-DD/")]
+
+    subgraph AF["Airflow (Docker Compose), hourly"]
+        T["load_events task<br/>list, filter, download"]
+    end
+
+    subgraph SF["Snowflake"]
+        ST[/"Internal stage"/]
+        RAW[("RAW_EVENTS<br/>append only")]
+        DT[("DT_EVENTS<br/>dynamic table, 1 hour lag")]
+    end
+
+    S3 -->|last 3 days| T
+    RAW -.->|loaded keys and ETags| T
+    T -->|PUT| ST
+    ST -->|COPY, then purge| RAW
+    RAW -->|type and deduplicate| DT
+    DT --> A["Data champions<br/>(read only)"]
 ```
-generator ──NDJSON──▶ S3 ──▶ Airflow ──PUT──▶ internal stage ──COPY──▶ RAW_EVENTS ──▶ DT_EVENTS
-```
 
-- The generator writes synthetic rental events under `ingestion_date=YYYY-MM-DD/` folders.
-- The `s3_to_snowflake` DAG lists the last three arrival dates, downloads only files whose key and ETag are not yet in `RAW_EVENTS`, and loads them.
-- `DT_EVENTS` is a dynamic table with typed columns, one row per `event_id` (latest update wins) and a one-hour freshness target.
+## What I built
 
-## Prerequisites
+| Part | Where | What it does |
+|---|---|---|
+| Event generator | [`generator/`](generator/) | Writes randomly named rental event files (3–15 KB) for the last 3 days. Published as `prabs05/grover-generator:1.0.0` (`amd64`, `arm64`) |
+| Ingestion DAG | [`airflow/`](airflow/) | Loads files whose key and ETag are not yet in `RAW_EVENTS` |
+| Snowflake objects | [`snowflake/`](snowflake/) | Stage, raw table, dynamic table and read-only analyst access |
+| Local Airflow | [`docker-compose.yaml`](docker-compose.yaml) | Airflow 2.11.2 with CeleryExecutor |
+| AWS resources (optional) | [`terraform/`](terraform/) | Bucket and least-privilege IAM role |
 
-- Git and Docker with the `docker compose` plugin
-- [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
-- A Snowflake account with a warehouse and a role that can create the objects
-- [Terraform](https://developer.hashicorp.com/terraform/install), only if you want this repository to create the AWS resources
+# Run it
+
+You need Docker with Compose, an S3 bucket and a Snowflake account.
 
 ## 1. Configure
 
@@ -23,262 +46,152 @@ generator ──NDJSON──▶ S3 ──▶ Airflow ──PUT──▶ internal
 cp .env.example .env
 ```
 
+Fill in these values in `.env`:
+
 | Setting | Value |
 |---|---|
-| `AWS_DEFAULT_REGION`, `S3_BUCKET`, `S3_PREFIX` | Your bucket. The default prefix is `ecommerce/events/` |
-| `AWS_PROFILE` | Host profile used to obtain runtime credentials |
-| `GENERATOR_IMAGE` | Versioned generator image |
-| `SNOWFLAKE_PRIVATE_KEY_FILE` | Absolute path to your PKCS#8 key, stored outside the repository |
+| `AWS_DEFAULT_REGION`, `S3_BUCKET` | Your bucket |
+| `S3_PREFIX` | Keep `ecommerce/events/`, or choose your own |
+| `SNOWFLAKE_ACCOUNT`, `_USER`, `_ROLE`, `_WAREHOUSE`, `_DATABASE`, `_SCHEMA` | Your Snowflake settings, for example role `AIRFLOW`, warehouse `INGESTION`, database `RAW`, schema `ECOMMERCE_DATA` |
+| `SNOWFLAKE_PRIVATE_KEY_FILE` | Absolute path to your private key (step 3) |
+| `SNOWFLAKE_PRIVATE_KEY_PASSPHRASE` | Empty if the key is not encrypted |
 | `AIRFLOW_FERNET_KEY` | Output of `python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'` |
 
-Fill in the `SNOWFLAKE_*` entries too: Airflow builds its connection from them. Leave the passphrase empty for an unencrypted key. On Linux, also set `AIRFLOW_UID` to your user ID so the container can read the key.
+On Linux, also set `AIRFLOW_UID` to your user ID (`id -u`) so Airflow can read the key.
 
-## 2. AWS setup
-
-**Existing bucket.** Set the bucket, region and event prefix in your local configuration. Use a runtime role with bucket location access, listing limited to the event prefix, and object read/write access under that prefix. Continue directly to the generator once those permissions are verified.
-
-**New bucket.** In an isolated test account, the administrator bootstraps the provisioning user `terraform_user`, the execution role `terraform_role` and its provisioning policy `terraform_policy`. The user must be able to assume the execution role. Its policy must permit management of the chosen bucket and the three application IAM resources named below. Configure the local `terraform_role` AWS profile with that role's ARN and `source_profile = terraform_user`. Terraform uses this profile directly.
-
-From the repository root, set these three shell variables to the values selected in your local configuration. Bucket names are globally unique, so choose your own.
+Then put AWS credentials in your terminal. Use the same terminal for steps 2 and 4.
 
 ```bash
-export TF_VAR_bucket_name=your-unique-bucket-name
-export TF_VAR_region=eu-central-1
-export TF_VAR_prefix=ecommerce/events/
-aws sts get-caller-identity --profile terraform_role
-AWS_PROFILE=terraform_role terraform -chdir=terraform init
-AWS_PROFILE=terraform_role terraform -chdir=terraform fmt -check
-AWS_PROFILE=terraform_role terraform -chdir=terraform validate
-AWS_PROFILE=terraform_role terraform -chdir=terraform plan -out=step2.tfplan
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+# export AWS_SESSION_TOKEN=...   # only for temporary credentials
 ```
 
-If the CLI authenticates but Terraform reports `failed to load assume role` for the source profile, run the plan in this subshell. The CLI resolves the same provisioning role and the provider uses its temporary session. Use the same wrapper for an approved apply or cleanup, replacing only the Terraform command inside it.
+With an AWS CLI profile, use `eval "$(aws configure export-credentials --profile YOUR_PROFILE --format env)"` instead.
+
+The credentials need `s3:ListBucket` on the bucket, plus `s3:GetObject` and `s3:PutObject` under your prefix.
+
+## 2. Generate events into your bucket
 
 ```bash
-(
-  role_env=$(aws configure export-credentials --profile terraform_role --format env) || exit 1
-  eval "$role_env"
-  unset role_env AWS_PROFILE AWS_DEFAULT_PROFILE
-  terraform -chdir=terraform plan -out=step2.tfplan
-)
-```
-
-Review the account, region, and bucket before applying. Terraform enables versioning and all four public access blocks. The bucket uses Amazon S3’s default SSE-S3 encryption for new uploads. Storage for retained versions and S3 requests can incur charges. Only `airflow_user` and the same account’s `terraform_user` are trusted to assume `airflow_role`. The DAG uses that role’s temporary credentials to list and read S3 events for ingestion into Snowflake. Review the trust and the dedicated `airflow_policy` in `terraform/main.tf`. Terraform may display generated policy JSON as known after apply because it references new resource ARNs.
-
-After approval, apply the reviewed plan and configure the runtime profile. Use your existing `terraform_user` profile to obtain temporary runtime credentials on the host. This keeps `airflow_user` keyless.
-
-```bash
-AWS_PROFILE=terraform_role terraform -chdir=terraform apply step2.tfplan
-terraform -chdir=terraform output
-aws configure set role_arn "$(terraform -chdir=terraform output -raw runtime_role_arn)" --profile airflow_role
-aws sts get-caller-identity --profile terraform_user
-aws configure set source_profile terraform_user --profile airflow_role
-aws configure set region "$TF_VAR_region" --profile airflow_role
-aws sts get-caller-identity --profile airflow_role
-```
-
-Use the output bucket, region and prefix for both applications. Set `AWS_PROFILE=airflow_role` for local runtime commands. For container runs, export the role's temporary credentials in a subshell with `eval "$(aws configure export-credentials --profile airflow_role --format env)"` and pass only `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` as credential variables by name. Keep provisioning profiles on the host.
-
-Verify versioning is enabled, all four public access blocks are true, encryption uses AES256, and the attached policy is `airflow_policy`. Then write, list and read a uniquely named probe outside the ingestion date folders.
-
-```bash
-aws s3api get-bucket-versioning --bucket "$TF_VAR_bucket_name" --profile terraform_role
-aws s3api get-public-access-block --bucket "$TF_VAR_bucket_name" --profile terraform_role
-aws s3api get-bucket-encryption --bucket "$TF_VAR_bucket_name" --profile terraform_role
-aws iam list-attached-role-policies --role-name airflow_role --profile terraform_role
-probe_key="${TF_VAR_prefix}_setup/$(uuidgen)"
-printf 'runtime probe\n' | aws s3 cp - "s3://$TF_VAR_bucket_name/$probe_key" --profile airflow_role
-aws s3api list-objects-v2 --bucket "$TF_VAR_bucket_name" --prefix "$probe_key" --profile airflow_role
-aws s3 cp "s3://$TF_VAR_bucket_name/$probe_key" - --profile airflow_role
-```
-
-## 3. Generate events
-
-The generator is published as `prabs05/grover-generator:1.0.0` (`linux/amd64` and `linux/arm64`).
-
-If you already have AWS credentials in your shell, running the image is enough:
-
-```bash
-docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-  -e AWS_DEFAULT_REGION=eu-central-1 -e S3_BUCKET=your-unique-bucket-name \
+docker run --rm \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+  -e AWS_DEFAULT_REGION=eu-central-1 \
+  -e S3_BUCKET=your-bucket \
+  -e S3_PREFIX=ecommerce/events/ \
   prabs05/grover-generator:1.0.0
 ```
 
-To use a local AWS profile instead:
+Each run adds 10–20 files per day for today and the two previous days (UTC), and prints `total_events`. Add `--days 1 --files-per-day 10` for a smaller run.
+
+## 3. Create the Snowflake objects
+
+**Key pair.** Create one outside the repository and register the public key on your user ([Snowflake guide](https://docs.snowflake.com/en/user-guide/key-pair-auth)):
 
 ```bash
-docker pull prabs05/grover-generator:1.0.0  # or: docker build -t prabs05/grover-generator:1.0.0 ./generator
-
-export S3_BUCKET=your-unique-bucket-name AWS_DEFAULT_REGION=eu-central-1 S3_PREFIX=ecommerce/events/
-run_generator() (
-  role_env=$(aws configure export-credentials --profile airflow_role --format env) || exit 1
-  eval "$role_env"
-  docker run --rm -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-    -e S3_BUCKET -e AWS_DEFAULT_REGION -e S3_PREFIX "$@"
-)
-run_generator prabs05/grover-generator:1.0.0
+openssl genrsa 2048 | openssl pkcs8 -topk8 -inform PEM -out ~/snowflake_key.p8 -nocrypt
+openssl rsa -in ~/snowflake_key.p8 -pubout -out ~/snowflake_key.pub
 ```
-
-This uploads 10–20 files for each of the last three UTC dates, each 3,000–15,000 bytes. Use `--files-per-day` for a fixed count. Keep the printed `total_events` to compare with the raw row count.
-
-## 4. Create the Snowflake objects
-
-Run [`snowflake/tables_ddl.sql`](snowflake/tables_ddl.sql) in Snowsight. It uses role `AIRFLOW`, warehouse `INGESTION` and schema `RAW.ECOMMERCE_DATA`; edit these names if yours differ. Use one schema per source bucket. Register the public half of your key pair on the Snowflake user ([key-pair authentication](https://docs.snowflake.com/en/user-guide/key-pair-auth)).
-
-If a separate role owns the objects, have an authorized administrator run the following grants once after setup and assign the runtime role to the service user. The owner needs continued warehouse usage and access to the raw table for scheduled refreshes. [Dynamic table privileges](https://docs.snowflake.com/en/user-guide/dynamic-tables-privileges)
 
 ```sql
-GRANT USAGE ON WAREHOUSE INGESTION TO ROLE AIRFLOW;
-GRANT USAGE ON DATABASE RAW TO ROLE AIRFLOW;
-GRANT USAGE ON SCHEMA RAW.ECOMMERCE_DATA TO ROLE AIRFLOW;
-GRANT READ ON STAGE RAW.ECOMMERCE_DATA.EVENTS_INTERNAL_STAGE TO ROLE AIRFLOW;
-GRANT WRITE ON STAGE RAW.ECOMMERCE_DATA.EVENTS_INTERNAL_STAGE TO ROLE AIRFLOW;
-GRANT SELECT, INSERT ON TABLE RAW.ECOMMERCE_DATA.RAW_EVENTS TO ROLE AIRFLOW;
-GRANT SELECT ON DYNAMIC TABLE RAW.ECOMMERCE_DATA.DT_EVENTS TO ROLE AIRFLOW;
+ALTER USER YOUR_USER SET RSA_PUBLIC_KEY='<contents of snowflake_key.pub without the BEGIN and END lines>';
 ```
 
-Verify the objects:
+**Objects.** Run [`snowflake/tables_ddl.sql`](snowflake/tables_ddl.sql) in Snowsight.
 
-```sql
-USE SCHEMA RAW.ECOMMERCE_DATA;
-SHOW STAGES LIKE 'EVENTS_INTERNAL_STAGE';
-DESCRIBE TABLE RAW_EVENTS;
-SHOW DYNAMIC TABLES LIKE 'DT_EVENTS';
-SHOW GRANTS ON TABLE RAW_EVENTS;
-SHOW GRANTS ON STAGE EVENTS_INTERNAL_STAGE;
-SELECT COUNT(*) AS raw_rows FROM RAW_EVENTS;
+**You can use your existing role and warehouse.** The script uses `AIRFLOW` and `INGESTION`, so replace those names before running it:
 
--- Raw rows excluded from publication due to a missing ID or invalid timestamp.
-SELECT COUNT(*) AS invalid_rows
-FROM RAW_EVENTS
-WHERE NULLIF(TRIM(STRIP_NULL_VALUE(payload:event_id)::VARCHAR), '') IS NULL
-   OR TRY_TO_TIMESTAMP_TZ(STRIP_NULL_VALUE(payload:event_timestamp)::VARCHAR) IS NULL
-   OR TRY_TO_TIMESTAMP_TZ(STRIP_NULL_VALUE(payload:event_updated_at)::VARCHAR) IS NULL;
-```
+- `USE ROLE AIRFLOW;`
+- `USE WAREHOUSE INGESTION;`
+- `WAREHOUSE = INGESTION` in the dynamic table definition
 
-## 5. Start Airflow
+Set the same names in `SNOWFLAKE_ROLE` and `SNOWFLAKE_WAREHOUSE` in `.env`. The role needs usage on the warehouse and permission to create the database (or use of an existing one), schema, stage, table and dynamic table.
 
-The stack runs Airflow 2.11.2 with the CeleryExecutor (PostgreSQL, Redis, scheduler, worker, triggerer, webserver).
+To use a different database or schema than `RAW.ECOMMERCE_DATA`, also change those names in the script and in `SNOWFLAKE_DATABASE` and `SNOWFLAKE_SCHEMA`.
 
-> Export AWS credentials in the same shell **before** starting. Without them `load_events` fails with `NoCredentialsError`.
+The script creates:
+
+| Object | Purpose |
+|---|---|
+| `EVENTS_INTERNAL_STAGE` | Holds files briefly before `COPY` |
+| `RAW_EVENTS` | Every loaded row with its source file, ETag and load time |
+| `DT_EVENTS` | Typed events, one row per `event_id` (latest update wins) |
+
+Optional: [`snowflake/analyst_access.sql`](snowflake/analyst_access.sql) gives analysts read access to `DT_EVENTS` only. Replace the warehouse, database and schema names there too.
+
+## 4. Run the pipeline
 
 ```bash
-role_env=$(aws configure export-credentials --profile airflow_role --format env) && eval "$role_env"
-unset role_env
-docker compose config --quiet
-docker compose up airflow-init
 docker compose up -d --build
-docker compose exec airflow-scheduler airflow dags list-import-errors
-```
-
-Compose builds the `snowflake_conn` connection from the `SNOWFLAKE_*` values in `.env`, so nothing needs to be created in the UI. It does not appear in the UI's connection list.
-
-Then start the DAG:
-
-```bash
+docker compose ps      # wait until the services are healthy
 docker compose exec airflow-scheduler airflow dags unpause s3_to_snowflake
 docker compose exec airflow-scheduler airflow dags trigger s3_to_snowflake
 ```
 
-Open `http://localhost:8080` (`airflow` / `airflow`, local demo only). The `load_events` log shows the `COPY` results and file count. It retries four times at five-minute intervals, one run at a time, on an hourly UTC schedule.
+Open `http://localhost:8080` (`airflow` / `airflow`). The `load_events` task log shows the number of files loaded. The Snowflake connection is built from `.env`, so there is nothing to set up in the UI.
 
-## 6. Verify
+If you see `NoCredentialsError` or `ExpiredToken`, export the AWS credentials again (step 1) and rerun `docker compose up -d`.
+
+## 5. Check the result
 
 ```sql
 USE SCHEMA RAW.ECOMMERCE_DATA;
-ALTER DYNAMIC TABLE DT_EVENTS REFRESH;  -- optional, instead of waiting
+ALTER DYNAMIC TABLE DT_EVENTS REFRESH;   -- or wait for the 1 hour lag
 
-SELECT COUNT(*) AS raw_rows, COUNT(DISTINCT source_file, source_etag) AS revisions
-FROM RAW_EVENTS;
-
--- Both should return no rows.
-SELECT source_file, source_etag, file_row_number, COUNT(*) AS copies
-FROM RAW_EVENTS GROUP BY 1, 2, 3 HAVING COUNT(*) > 1;
-
-SELECT event_id, COUNT(*) AS copies FROM DT_EVENTS GROUP BY 1 HAVING COUNT(*) > 1;
-
-LIST @EVENTS_INTERNAL_STAGE;  -- empty after a successful load
+SELECT COUNT(*) AS raw_rows, COUNT(DISTINCT source_file, source_etag) AS files FROM RAW_EVENTS;
+SELECT COUNT(*) AS published_events FROM DT_EVENTS;
 ```
 
-To check incremental loading, note the counts, trigger the DAG again (they should not change), then run `run_generator prabs05/grover-generator:1.0.0 --days 1 --files-per-day 10` and trigger once more (ten more revisions).
+On a first load, `raw_rows` equals the generator's `total_events`. Published events are fewer, because each file contains one billing correction that replaces an earlier row.
 
-### Backfill
+**Incremental check:** trigger the DAG again and the counts stay the same. Run the generator again, trigger, and only the new files are added.
 
-Scheduled runs cover the run date and the two days before. Load an older arrival date with:
+**Backfill** an older date that the 3-day window no longer covers:
 
 ```bash
-docker compose exec airflow-scheduler airflow dags trigger s3_to_snowflake \
-  --conf '{"arrival_date":"2026-12-01"}'
+docker compose exec airflow-scheduler airflow dags trigger s3_to_snowflake --conf '{"arrival_date":"2026-12-01"}'
 ```
 
-### Lint
+Stop the stack with `docker compose down`.
 
-```bash
-uvx ruff check generator airflow
-terraform -chdir=terraform fmt -check
-```
+# Design decisions
 
-## Troubleshooting
+| Decision | Why | Trade-off |
+|---|---|---|
+| Internal stage | No storage integration or cross-account trust to set up | Files pass through the Airflow worker. At higher volume, use an external stage with Snowpipe |
+| `RAW_EVENTS` records what was loaded | Retries are safe without a separate state table. `COPY` history alone is not enough: a purged file uploaded again is loaded again | A file with no loadable rows is retried on each run |
+| 3-day window | Each run lists only a few folders | Older late files need a backfill |
+| Key plus ETag | Detects new and changed files | Versions overwritten between runs are not captured |
+| `ON_ERROR = 'SKIP_FILE'` | A bad file does not block good ones | The run fails afterwards so that someone looks at it |
+| Dynamic table | Snowflake handles incremental refresh and deduplication | One hour lag is a target, not a guarantee |
 
-| Symptom | Fix |
+**Edge cases handled:** retry after a committed `COPY`, changed or duplicate files, late and stale updates, malformed files, empty files (skipped) and long S3 prefixes. The part of a key after its date folder must be 87 bytes or less.
+
+**For about 30 data champions:** they share one published table with read-only access. In production I would add failure and freshness alerts, a separate analyst warehouse and a named owner for schema changes.
+
+# Testing
+
+| Test | Result |
 |---|---|
-| `NoCredentialsError` or `ExpiredToken` | Export credentials again (step 5), then `docker compose up -d --no-deps --force-recreate airflow-worker`. Run `aws login` first if the export fails |
-| `Not loaded. Missing after COPY ...` | Check the `COPY` results in the log, then correct, rename or remove the named objects in S3 |
-| Snowflake authentication fails | Check the account identifier, the registered public key and the `SNOWFLAKE_*` values in `.env`, then run `docker compose up -d` again |
+| 150 new files (3,203 events) | All loaded |
+| Rerun with no new data | Nothing loaded |
+| 10 more files (197 events) | Only those 10 loaded, no duplicates |
+| Edge cases above, in a temporary schema | Passed |
 
-## Design decisions and trade-offs
+Lint checks: `uvx ruff check generator airflow` and `terraform -chdir=terraform fmt -check`.
 
-- **Internal stage.** No storage integration or cross-account trust is needed, so setup is easy to reproduce. The cost is that every file passes through the Airflow worker. At larger volume, an external stage with Snowpipe would avoid that.
-- **`RAW_EVENTS` as the ledger.** Comparing key and ETag with loaded rows makes retries safe without an extra state table. `COPY` load history alone is not enough: a purged file that is uploaded again is loaded again. A fully rejected file leaves no row, so it is retried and fails the run while it stays in the window.
-- **Three-day window.** Each run lists a small, fixed set of folders. Later arrivals in older folders need a backfill.
-- **Key plus ETag.** A changed file is loaded as a new revision. Intermediate versions between runs, or a file overwritten while being downloaded, are not tracked exactly; S3 version IDs would be needed for that.
-- **`ON_ERROR = 'SKIP_FILE'`.** One bad file does not block the valid ones, and the run then fails so it is noticed.
-- **Staged filenames.** The S3 folder is carried in the stage path and the rest of the key in the filename, so prefix length does not matter. The part after the date folder must be 87 bytes or less; a longer name is not loaded and fails the run after the other files load. Empty files are skipped with a warning.
-- **Target lag.** One hour is a freshness goal, not a guaranteed refresh time.
+# Optional: create the AWS resources with Terraform
 
-## Serving the data champions
+Skip this if you already have a bucket. Terraform creates a versioned, private bucket, the `airflow_role` with access limited to the event prefix, and a keyless `airflow_user`.
 
-About 30 analysts query the same published table. [`snowflake/analyst_access.sql`](snowflake/analyst_access.sql):
-
-- adds table and column descriptions;
-- creates the `EVENTS_ANALYST` role, which can query `DT_EVENTS` but not the raw payloads or stage;
-- lists queries for load freshness and failed refreshes.
-
-Failed loads show as failed Airflow runs after four retries. No alerts are sent: a production setup would add Airflow failure notifications, a freshness alert (a run that finds no files succeeds), a separate analyst warehouse with a resource monitor, and a named owner for schema changes.
-
-## Shutdown and cleanup
-
-`docker compose down` stops the stack and keeps its metadata; add `-v` to delete it. Suspend the dynamic table with `ALTER DYNAMIC TABLE DT_EVENTS SUSPEND` to stop warehouse use.
-
-To remove AWS resources, first delete all object versions and delete markers in the test bucket (Terraform does not empty it), then run:
+It expects an IAM user named `terraform_user` (trusted to assume `airflow_role`) and an AWS CLI profile `terraform_role` that is allowed to create these resources.
 
 ```bash
-AWS_PROFILE=terraform_role terraform -chdir=terraform plan -destroy -out=cleanup.tfplan
-AWS_PROFILE=terraform_role terraform -chdir=terraform apply cleanup.tfplan
+export TF_VAR_bucket_name=your-unique-bucket-name TF_VAR_region=eu-central-1
+export AWS_PROFILE=terraform_role
+terraform -chdir=terraform init
+terraform -chdir=terraform plan -out=tf.tfplan
+terraform -chdir=terraform apply tf.tfplan
+unset AWS_PROFILE
 ```
 
-## Verification status
-
-End-to-end run of the current code, starting from 42 files (884 raw rows) already loaded:
-
-| Step | Files loaded | Raw rows | Revisions | Published events |
-|---|---|---|---|---|
-| Generate 150 files (3,203 events), run DAG | 150 | 4,087 | 192 | |
-| Run again with no new data | 0 | 4,087 | 192 | |
-| Generate 10 files (197 events), run DAG, refresh | 10 | 4,284 | 202 | 4,082 |
-
-The published count equals the distinct event IDs in raw. Both duplicate queries returned no rows and the internal stage was empty. `ruff check` and `terraform fmt -check` passed.
-
-Edge cases, run with the current DAG in a temporary schema (all passed):
-
-| Scenario | Result |
-|---|---|
-| Task fails after `COPY` commits, then retries | No rows loaded twice |
-| Same key with changed content | Loaded as a second revision |
-| Identical content under two keys | Both in raw, one published event |
-| Stale update after a newer correction, and a late new event | Newer correction kept, late event published |
-| Malformed file beside a valid one | Valid file loaded, bad file reported, corrected file loads |
-| Empty file | Skipped |
-| Filename over the limit | Reported, other files loaded |
-| Older arrival date | Ignored by the 3-day window, loaded once by backfill |
-| Long S3 prefix (245-byte keys) | Keys and ETags match S3 |
+The output `runtime_role_arn` is the role to use for steps 2 and 4. To remove everything later, empty the bucket (including old versions) and run `terraform -chdir=terraform destroy` with the same settings.
