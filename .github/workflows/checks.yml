@@ -1,0 +1,41 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Lint Python
+        run: pipx run ruff==0.17.7 check generator airflow tests
+
+      - name: Check Terraform
+        run: |
+          terraform -chdir=terraform fmt -check
+          terraform -chdir=terraform init -backend=false
+          terraform -chdir=terraform validate
+
+      - name: Check Compose file
+        run: AIRFLOW_FERNET_KEY=ci docker compose --env-file .env.example config --quiet
+
+      - name: Test generator
+        run: |
+          docker build -t generator ./generator
+          docker run --rm generator --help
+          docker run --rm -w /app -e PYTHONPATH=/app -v "$PWD/tests:/tests:ro" \
+            --entrypoint python generator /tests/test_generator.py -v
+
+      - name: Test DAG import
+        run: |
+          docker build -t airflow .
+          docker run --rm -v "$PWD/airflow/dags:/opt/airflow/dags:ro" \
+            -v "$PWD/airflow/sql:/opt/airflow/sql:ro" -v "$PWD/tests:/opt/airflow/tests:ro" \
+            airflow python /opt/airflow/tests/check_dag.py

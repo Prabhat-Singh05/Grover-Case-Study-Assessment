@@ -1,4 +1,6 @@
-# Grover data engineering case study
+# Grover Case Study
+
+[![checks](https://github.com/Prabhat-Singh05/Grover-Case-Study-Assessment/actions/workflows/checks.yml/badge.svg)](https://github.com/Prabhat-Singh05/Grover-Case-Study-Assessment/actions/workflows/checks.yml)
 
 The legacy pipeline scans the whole S3 bucket and overwrites the target table on every run. This one loads **only new or changed files** and appends them, so history is kept and reruns are safe.
 
@@ -26,15 +28,34 @@ flowchart LR
     DT --> A["Data champions<br/>(read only)"]
 ```
 
-## What I built
+## Components and project layout
 
-| Part | Where | What it does |
-|---|---|---|
-| Event generator | [`generator/`](generator/) | Writes randomly named rental event files (3–15 KB) for the last 3 days. Published as `prabs05/grover-generator:1.0.0` (`amd64`, `arm64`) |
-| Ingestion DAG | [`airflow/`](airflow/) | Loads files whose key and ETag are not yet in `RAW_EVENTS` |
-| Snowflake objects | [`snowflake/`](snowflake/) | Stage, raw table, dynamic table and read-only analyst access |
-| Local Airflow | [`docker-compose.yaml`](docker-compose.yaml) | Airflow 2.11.2 with CeleryExecutor |
-| AWS resources (optional) | [`terraform/`](terraform/) | Bucket and least-privilege IAM role |
+```
+.
+├── generator/              # Event generator and its Dockerfile
+│   └── generate.py
+├── airflow/
+│   ├── dags/s3_to_snowflake.py
+│   └── sql/                # COPY and loaded-file queries
+├── snowflake/
+│   ├── tables_ddl.sql      # Stage, raw table, dynamic table
+│   └── analyst_access.sql  # Read-only analyst access
+├── terraform/              # AWS bucket and IAM (optional)
+├── tests/                  # Generator and DAG import checks
+├── .github/workflows/      # Runs the checks on every push
+├── docker-compose.yaml     # Local Airflow stack
+├── Dockerfile              # Airflow image
+├── requirements.txt        # Airflow dependencies
+└── .env.example            # Configuration template
+```
+
+| Component | What it does |
+|---|---|
+| Event generator | Writes randomly named rental event files (3–15 KB) for the last 3 days. Published as `prabs05/grover-generator:1.0.0` (`amd64`, `arm64`) |
+| Ingestion DAG | Loads files whose key and ETag are not yet in `RAW_EVENTS` |
+| Snowflake objects | Stage, raw table, dynamic table and read-only analyst access |
+| Local Airflow | Airflow 2.11.2 with CeleryExecutor |
+| AWS resources (optional) | Bucket and least-privilege IAM role |
 
 # Run it
 
@@ -177,7 +198,13 @@ Stop the stack with `docker compose down`.
 | 10 more files (197 events) | Only those 10 loaded, no duplicates |
 | Edge cases above, in a temporary schema | Passed |
 
-Lint checks: `uvx ruff check generator airflow` and `terraform -chdir=terraform fmt -check`.
+The table above was run by hand against AWS and Snowflake.
+
+[GitHub Actions](.github/workflows/checks.yml) runs these on every push, without any cloud credentials:
+
+- `ruff` lint, `terraform fmt` and `validate`, and a Compose file check
+- generator image build, with a test that files are valid NDJSON of 2–16 KB
+- Airflow image build and DAG import
 
 # Optional: create the AWS resources with Terraform
 
