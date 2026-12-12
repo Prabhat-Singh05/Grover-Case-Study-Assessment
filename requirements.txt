@@ -1,0 +1,9 @@
+apache-airflow==2.11.2
+# Airflow 2.11.2 requires mutable Fernet objects; cryptography 51 breaks this.
+cryptography==50.0.2
+apache-airflow-providers-celery==4.0.1
+apache-airflow-providers-snowflake==6.22.0
+apache-airflow-providers-common-sql==3.2.0
+apache-airflow-providers-postgres==7.1.2
+boto3==1.44.23
+snowflake-connector-python==4.8.1

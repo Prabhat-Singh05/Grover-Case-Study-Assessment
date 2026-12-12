@@ -1,0 +1,32 @@
+# Local configuration and credentials
+.env
+.env.*
+!/.env.example
+.envrc
+.aws/
+*.pem
+*.p8
+*.key
+*.p12
+*.pfx
+
+# Terraform working files
+.terraform/
+.terraformrc
+terraform.rc
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+*.plan
+tfplan
+
+# Caches and logs
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+logs/
+*.log
