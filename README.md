@@ -183,9 +183,10 @@ Stop the stack with `docker compose down`.
 | 3-day window | Each run lists only a few folders | Older late files need a backfill |
 | Key plus ETag | Detects new and changed files | Versions overwritten between runs are not captured |
 | `ON_ERROR = 'SKIP_FILE'` | A bad file does not block good ones | The run fails afterwards so that someone looks at it |
+| S3 details stored in the staged filename | `COPY` can record each row's source file without a lookup table | Names after the date folder are limited to 87 bytes. Longer ones are reported and not loaded |
 | Dynamic table | Snowflake handles incremental refresh and deduplication | One hour lag is a target, not a guarantee |
 
-**Edge cases handled:** retry after a committed `COPY`, changed or duplicate files, late and stale updates, malformed files, empty files (skipped) and long S3 prefixes. The part of a key after its date folder must be 87 bytes or less.
+**Edge cases handled:** retry after a committed `COPY`, changed or duplicate files, late and stale updates, malformed files and empty files (skipped).
 
 **For about 30 data champions:** they share one published table with read-only access. In production I would add failure and freshness alerts, a separate analyst warehouse and a named owner for schema changes.
 
