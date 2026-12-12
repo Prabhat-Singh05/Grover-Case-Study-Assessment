@@ -15,7 +15,7 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
 
       - name: Lint Python
-        run: pipx run ruff==0.17.7 check generator airflow tests
+        run: pipx run ruff==0.17.7 check data-generator airflow tests
 
       - name: Check Terraform
         run: |
@@ -28,7 +28,7 @@ jobs:
 
       - name: Test generator
         run: |
-          docker build -t generator ./generator
+          docker build -t generator ./data-generator
           docker run --rm generator --help
           docker run --rm -w /app -e PYTHONPATH=/app -v "$PWD/tests:/tests:ro" \
             --entrypoint python generator /tests/test_generator.py -v

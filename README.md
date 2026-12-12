@@ -32,7 +32,7 @@ flowchart LR
 
 ```
 .
-├── generator/              # Event generator and its Dockerfile
+├── data-generator/         # Event generator and its Dockerfile
 │   └── generate.py
 ├── airflow/
 │   ├── dags/s3_to_snowflake.py
@@ -51,7 +51,7 @@ flowchart LR
 
 | Component | What it does |
 |---|---|
-| Event generator | Writes randomly named rental event files (3–15 KB) for the last 3 days. Published as `prabs05/grover-generator:1.0.0` (`amd64`, `arm64`) |
+| Event generator | Writes randomly named rental event files (3–15 KB) for the last 3 days. Published as `prabs05/grover-data-generator:1.0.0` (`amd64`, `arm64`) |
 | Ingestion DAG | Loads files whose key and ETag are not yet in `RAW_EVENTS` |
 | Snowflake objects | Stage, raw table, dynamic table and read-only analyst access |
 | Local Airflow | Airflow 2.11.2 with CeleryExecutor |
@@ -99,7 +99,7 @@ docker run --rm \
   -e AWS_DEFAULT_REGION=eu-central-1 \
   -e S3_BUCKET=your-bucket \
   -e S3_PREFIX=ecommerce/events/ \
-  prabs05/grover-generator:1.0.0
+  prabs05/grover-data-generator:1.0.0
 ```
 
 Each run adds 10–20 files per day for today and the two previous days (UTC), and prints `total_events`. Add `--days 1 --files-per-day 10` for a smaller run.
