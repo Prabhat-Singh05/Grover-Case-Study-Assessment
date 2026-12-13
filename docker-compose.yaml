@@ -35,6 +35,8 @@ x-airflow-common:
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    # Optional Slack alerts for failed tasks.
+    SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
     # Built from .env, so no connection has to be created by hand.
     AIRFLOW_CONN_SNOWFLAKE_CONN: >-
       {"conn_type": "snowflake",

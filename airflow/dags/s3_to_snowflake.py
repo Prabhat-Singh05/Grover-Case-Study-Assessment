@@ -8,6 +8,7 @@ from airflow.decorators import dag, task
 from airflow.operators.python import get_current_context
 from airflow.providers.common.sql.hooks.sql import fetch_all_handler
 from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
+from helpers.alerts import alert_failure
 
 SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 BATCH_SIZE = 500
@@ -34,7 +35,11 @@ def loaded_files(hook, prefixes):
     start_date=datetime(2026, 12, 11),
     catchup=False,
     max_active_runs=1,
-    default_args={"retries": 4, "retry_delay": timedelta(minutes=5)},
+    default_args={
+        "retries": 4,
+        "retry_delay": timedelta(minutes=5),
+        "on_failure_callback": alert_failure,
+    },
 )
 def s3_to_snowflake():
     @task

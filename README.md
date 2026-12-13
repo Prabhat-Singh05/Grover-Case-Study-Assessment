@@ -36,6 +36,7 @@ flowchart LR
 │   └── generate.py
 ├── airflow/
 │   ├── dags/s3_to_snowflake.py
+│   ├── dags/helpers/       # Failure alert
 │   └── sql/                # COPY and loaded-file queries
 ├── snowflake/
 │   ├── tables_ddl.sql      # Stage, raw table, dynamic table
@@ -150,6 +151,8 @@ docker compose exec airflow-scheduler airflow dags trigger s3_to_snowflake
 
 Open `http://localhost:8080` (`airflow` / `airflow`). The `load_events` task log shows the number of files loaded. The Snowflake connection is built from `.env`, so there is nothing to set up in the UI.
 
+**Slack alerts (optional).** To get a message when a task still fails after its four retries, set `SLACK_WEBHOOK_URL` in `.env` to a [Slack incoming webhook](https://api.slack.com/messaging/webhooks) and rerun `docker compose up -d`.
+
 If you see `NoCredentialsError` or `ExpiredToken`, export the AWS credentials again (step 1) and rerun `docker compose up -d`.
 
 ## 5. Check the result
@@ -188,7 +191,7 @@ Stop the stack with `docker compose down`.
 
 **Edge cases handled:** retry after a committed `COPY`, changed or duplicate files, late and stale updates, malformed files and empty files (skipped).
 
-**For about 30 data champions:** they share one published table with read-only access. In production I would add failure and freshness alerts, a separate analyst warehouse and a named owner for schema changes.
+**For about 30 data champions:** they share one published table with read-only access. In production I would add freshness alerts, a separate analyst warehouse and a named owner for schema changes.
 
 # Testing
 
